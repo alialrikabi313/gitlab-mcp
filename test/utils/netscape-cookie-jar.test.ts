@@ -37,6 +37,11 @@ function netscapeLine(domain: string, name: string, value: string, secure = "TRU
   return [domain, "TRUE", "/", secure, "0", name, value].join("\t");
 }
 
+/** A host-only entry: `FALSE` in the include-subdomains column. */
+function hostOnlyLine(domain: string, name: string, value: string, secure = "FALSE"): string {
+  return [domain, "FALSE", "/", secure, "0", name, value].join("\t");
+}
+
 /** Copy of the createCookieJar loop on origin/main before this change. */
 function loadLikeMain(content: string, jar: CookieJar): void {
   for (let line of content.split("\n")) {
@@ -343,6 +348,84 @@ describe("loadNetscapeCookies", () => {
       assert.deepEqual(cookieShape(jar), cookieShape(mainJar));
       assert.equal(log.calls.length, 1);
       assert.deepEqual(log.calls[0].obj, { cookieName: "ip_cookie", domain: "::1" });
+      assertSecretNotLogged(log.calls);
+    });
+  });
+
+  describe("with host-only entries (FALSE without a leading dot)", () => {
+    test("loads an IP entry and the valid entry after it, without a warning (#1206)", () => {
+      const content = [
+        "# Netscape HTTP Cookie File",
+        hostOnlyLine("192.168.1.10", "_gitlab_session", SECRET),
+        netscapeLine("gitlab.example.com", "remember_user_token", SECRET),
+        "",
+      ].join("\n");
+      const jar = new CookieJar();
+      const log = fakeLogger();
+
+      loadNetscapeCookies(content, jar, log);
+
+      assert.deepEqual(cookieKeys(jar, "http://192.168.1.10"), ["_gitlab_session"]);
+      assert.deepEqual(cookieKeys(jar, "https://gitlab.example.com"), ["remember_user_token"]);
+      assert.equal(log.calls.length, 0);
+    });
+
+    for (const { domain, url } of [
+      { domain: "127.0.0.1", url: "http://127.0.0.1" },
+      { domain: "127.1", url: "http://127.0.0.1" },
+      { domain: "0x7f000001", url: "http://127.0.0.1" },
+      { domain: "[::1]", url: "http://[::1]" },
+      { domain: "::1", url: "http://[::1]" },
+      { domain: "2001:db8::1", url: "http://[2001:db8::1]" },
+      { domain: "gitlab", url: "http://gitlab" },
+      { domain: "localhost", url: "http://localhost" },
+    ]) {
+      test(`loads ${domain} as a host-only cookie without a warning`, () => {
+        const jar = new CookieJar();
+        const log = fakeLogger();
+
+        loadNetscapeCookies(hostOnlyLine(domain, "_gitlab_session", SECRET), jar, log);
+
+        assert.deepEqual(cookieKeys(jar, url), ["_gitlab_session"]);
+        assert.equal(cookieShape(jar)[0].hostOnly, true);
+        assert.equal(log.calls.length, 0);
+      });
+    }
+
+    test("sends a host-only hostname cookie to that host only, not to its subdomains", () => {
+      const content = [
+        hostOnlyLine("gitlab.example.com", "host_only", SECRET, "TRUE"),
+        netscapeLine("gitlab.example.com", "domain_cookie", SECRET),
+      ].join("\n");
+      const jar = new CookieJar();
+      const log = fakeLogger();
+
+      loadNetscapeCookies(content, jar, log);
+
+      assert.deepEqual(cookieKeys(jar, "https://gitlab.example.com"), [
+        "domain_cookie",
+        "host_only",
+      ]);
+      assert.deepEqual(cookieKeys(jar, "https://evil.gitlab.example.com"), ["domain_cookie"]);
+      assert.equal(log.calls.length, 0);
+    });
+
+    test("keeps a leading-dot IP entry on the domain-cookie path, which still fails and warns", () => {
+      const content = [
+        hostOnlyLine("192.168.1.10", "host_only_ip", SECRET),
+        [".127.0.0.1", "FALSE", "/", "FALSE", "0", "leading_dot_ip", SECRET].join("\t"),
+      ].join("\n");
+      const jar = new CookieJar();
+      const log = fakeLogger();
+
+      assert.throws(() => loadNetscapeCookies(content, jar, log), PUBLIC_SUFFIX_ERROR);
+
+      assert.deepEqual(cookieKeys(jar, "http://192.168.1.10"), ["host_only_ip"]);
+      assert.deepEqual(
+        log.calls.map(call => call.obj),
+        [{ cookieName: "leading_dot_ip", domain: ".127.0.0.1" }]
+      );
+      assert.match(log.calls[0].msg, OUTCOME_WORDING);
       assertSecretNotLogged(log.calls);
     });
   });
